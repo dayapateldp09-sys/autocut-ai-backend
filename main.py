@@ -2,9 +2,16 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
+import secrets
 
-from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks
+from fastapi import (
+    FastAPI, UploadFile, File,
+    HTTPException, BackgroundTasks,
+    Header
+)
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 
 app = FastAPI(
     title="AutoCut AI Backend",
@@ -13,26 +20,66 @@ app = FastAPI(
 )
 
 MAX_SIZE = 20 * 1024 * 1024
+processing_lock = threading.Lock()
+
 
 @app.get("/")
 def home():
-    return {"status": "AutoCut AI Backend running"}
+    return {
+        "status": "AutoCut AI Backend running"
+    }
+
 
 @app.post("/edit")
 async def edit_video(
     background_tasks: BackgroundTasks,
-    file: UploadFile = File(...)
+    file: UploadFile = File(...),
+    x_api_key: str = Header(default="")
 ):
-    workdir = tempfile.mkdtemp(prefix="autocut_")
-    input_path = os.path.join(workdir, "input.mp4")
-    output_path = os.path.join(workdir, "output.mp4")
+
+    expected_key = os.environ.get("AUTOCUT_API_KEY")
+
+    if not expected_key:
+        raise HTTPException(
+            status_code=503,
+            detail="Server authentication not configured"
+        )
+
+    if not secrets.compare_digest(
+        x_api_key, expected_key
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized"
+        )
+
+    if not processing_lock.acquire(blocking=False):
+        raise HTTPException(
+            status_code=429,
+            detail="Server busy. Try again later."
+        )
+
+    workdir = None
 
     try:
+        workdir = tempfile.mkdtemp(
+            prefix="autocut_"
+        )
+
+        input_path = os.path.join(
+            workdir, "input.mp4"
+        )
+
+        output_path = os.path.join(
+            workdir, "output.mp4"
+        )
+
         size = 0
 
         with open(input_path, "wb") as f:
             while True:
                 chunk = await file.read(1024 * 1024)
+
                 if not chunk:
                     break
 
@@ -41,7 +88,7 @@ async def edit_video(
                 if size > MAX_SIZE:
                     raise HTTPException(
                         status_code=413,
-                        detail="Maximum upload size is 20 MB"
+                        detail="Maximum file size is 20 MB"
                     )
 
                 f.write(chunk)
@@ -49,7 +96,7 @@ async def edit_video(
         if size == 0:
             raise HTTPException(
                 status_code=400,
-                detail="Empty video file"
+                detail="Empty video"
             )
 
         command = [
@@ -66,7 +113,8 @@ async def edit_video(
         ]
 
         try:
-            result = subprocess.run(
+            result = await run_in_threadpool(
+                subprocess.run,
                 command,
                 capture_output=True,
                 text=True,
@@ -75,19 +123,22 @@ async def edit_video(
         except subprocess.TimeoutExpired:
             raise HTTPException(
                 status_code=504,
-                detail="Video processing timeout"
+                detail="Processing timeout"
             )
 
         if result.returncode != 0:
             raise HTTPException(
                 status_code=422,
-                detail="Video could not be processed"
+                detail="Video processing failed"
             )
 
         background_tasks.add_task(
-            shutil.rmtree, workdir,
+            shutil.rmtree,
+            workdir,
             ignore_errors=True
         )
+
+        workdir = None
 
         return FileResponse(
             output_path,
@@ -96,9 +147,13 @@ async def edit_video(
             background=background_tasks
         )
 
-    except Exception:
-        shutil.rmtree(workdir, ignore_errors=True)
-        raise
-
     finally:
         await file.close()
+
+        if workdir:
+            shutil.rmtree(
+                workdir,
+                ignore_errors=True
+            )
+
+        processing_lock.release()
